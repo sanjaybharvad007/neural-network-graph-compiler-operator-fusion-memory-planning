@@ -112,3 +112,44 @@ Full tables: [`results/tables.md`](results/tables.md).
 The optimized resnet14 is 15 convolutions (7 with a fused ReLU), 6 additions with a fused ReLU, 6 standalone ReLUs, one input scale-and-shift, an average and a linear layer. The largest difference from the exported graph's output, relative to the largest output value, is 6×10⁻⁸: float32 rounding of the folded weights.
 
 Two things survive that a reader might expect to vanish. The input normalization stays a separate node because its shift cannot be folded into the padded first convolution (§2). And six ReLUs stay unfused: each follows a residual addition whose ReLU was already fused, the leftover of the exporter's repeated ReLU. A pass that knows `relu(relu(x)) = relu(x)` would remove them; this compiler does not have it.
+
+### 4.2 Latency
+
+Milliseconds per image, one thread, median of five passes. "L0" is the lowered graph, "L3" the fully optimized one.
+
+| Variant | resnet8 | resnet14 | resnet20 | vgg6 |
+|---|---:|---:|---:|---:|
+| L0, dot schedule | 5.75 | 11.87 | 18.16 | 14.94 |
+| L3, dot schedule | 6.01 | 12.00 | 18.54 | 14.99 |
+| L0, axpy schedule | 3.20 | 6.23 | 9.33 | 1.90 |
+| L3, axpy schedule | 2.89 | 5.26 | 7.89 | 1.83 |
+| L0, tuned | 0.395 | 0.818 | 1.255 | 1.494 |
+| L3, tuned | 0.414 | 0.882 | 1.338 | 1.371 |
+| L3, tuned, one buffer per tensor | 0.424 | 0.911 | 1.403 | 1.454 |
+| PyTorch, exported graph | 0.572 | 1.075 | 1.530 | 1.288 |
+| PyTorch, optimized graph | 0.505 | 0.979 | 1.413 | 1.223 |
+
+- **Schedule.** From dot to tuned on the same optimized graph: 14.5×, 13.6×, 13.9× and 10.9×.
+- **Graph passes.** Under the plain axpy schedule the optimized graph is 4–19% faster than the lowered one. Under the tuned schedule it is 8% faster on vgg6 and 5–8% *slower* on the residual networks. The passes remove more than half the nodes, but the nodes they remove (a scale-and-shift, a ReLU, a copy) are cheap vectorized sweeps next to the convolutions. Why the result goes slightly negative I do not know; see §5.
+- **Against PyTorch.** Using PyTorch's better number (the optimized graph): 1.22× faster on resnet8, 1.11× on resnet14, 1.06× on resnet20, and 0.89× on vgg6. The advantage shrinks as the network grows and reverses on the wider network, where PyTorch's convolution library does better than a straightforward loop nest.
+- **Memory planning** makes the same code 2–6% faster, presumably through a smaller cache footprint.
+
+The PyTorch comparison is narrow on purpose: one thread, one small image at a time. That is where a specialized program with no per-operator dispatch has its best case. It says nothing about batches, large images or GPUs.
+
+### 4.3 Tuning
+
+![Tuning](results/figures/fig4_tuning.png)
+
+Billions of multiply-adds per second for each convolution shape in resnet14, by input channels per pass:
+
+| Convolution | 1 | 2 | 3 | 4 | 8 | Chosen |
+|---|---:|---:|---:|---:|---:|---:|
+| 32×32, 3→16, 3×3 | 2.0 | 6.9 | 20.2 | | | 3 |
+| 32×32, 16→16, 3×3 | 2.6 | 3.6 | 34.3 | 35.9 | 37.1 | 8 |
+| 32×32, 16→32, 3×3, stride 2 | 19.3 | 34.8 | 36.6 | 42.5 | 43.6 | 8 |
+
+(The other five shapes are in the tables file; all choose 8.)
+
+The two 16-output-channel convolutions are an order of magnitude slower than the rest until three or more input channels are processed per pass. With 16 outputs the running sums are a single 512-bit vector that is stored and reloaded on every pass, so each pass has to wait for the previous one; adding several products before the store removes most of those round trips. That explanation fits the numbers, but I did not read the generated assembly to confirm it, and it does not explain why the jump is at exactly three.
+
+This is why residual networks went from 5× slower than PyTorch to level with it: their first stage is all 16-channel convolutions.
