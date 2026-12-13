@@ -100,3 +100,61 @@ def eliminate_common_subexpressions(graph):
     g.nodes = out
     g.outputs = [mapping.get(o, o) for o in g.outputs]
     return g
+
+
+def fold_affine(graph):
+    """Merge an affine into the conv or dense next to it.
+
+    After:  conv -> affine becomes one conv with w*scale and b*scale+shift.
+            Needs the conv output to feed only the affine, and no activation
+            between them.
+    Before: affine -> conv becomes one conv with w scaled per input channel
+            and a bias absorbing the shift. The shift can only be absorbed
+            when pad == 0: with zero padding, border pixels see zeros where
+            the unfolded network would see `shift`, so the result differs.
+    """
+    g = graph.copy()
+    changed = True
+    while changed:
+        changed = False
+        by, use = g.by_name(), g.consumers()
+        for n in g.nodes:
+            if n.op != "affine" or by[n.inputs[1]].op != "const" or by[n.inputs[2]].op != "const":
+                continue
+            scale = by[n.inputs[1]].attrs["value"].astype(np.float64)
+            shift = by[n.inputs[2]].attrs["value"].astype(np.float64)
+            src = by[n.inputs[0]]
+            # --- after a conv or dense ---
+            if (src.op in ("conv", "dense") and not src.attrs.get("act") and len(use[src.name]) == 1
+                    and src.name not in g.outputs
+                    and by[src.inputs[1]].op == "const" and by[src.inputs[2]].op == "const"):
+                w = by[src.inputs[1]].attrs["value"].astype(np.float64) * scale
+                b = by[src.inputs[2]].attrs["value"].astype(np.float64) * scale + shift
+                wn = Node(n.name + "_w", "const", value=w.astype(np.float32))
+                bn = Node(n.name + "_b", "const", value=b.astype(np.float32))
+                merged = Node(n.name, src.op, [src.inputs[0], wn.name, bn.name], **dict(src.attrs, act=n.attrs.get("act")))
+                i = g.nodes.index(n)
+                g.nodes[i:i + 1] = [wn, bn, merged]
+                g.nodes.remove(src)
+                changed = True
+                break
+            # --- before a conv ---
+            users = use[n.name]
+            if (not n.attrs.get("act") and len(users) == 1 and users[0].op == "conv" and n.name not in g.outputs
+                    and users[0].inputs[0] == n.name
+                    and by[users[0].inputs[1]].op == "const" and by[users[0].inputs[2]].op == "const"
+                    and (users[0].attrs["pad"] == 0 or not np.any(shift))):
+                c = users[0]
+                w0 = by[c.inputs[1]].attrs["value"].astype(np.float64)
+                ic = w0.shape[2]
+                sc, sh = np.broadcast_to(scale, (ic,)), np.broadcast_to(shift, (ic,))
+                w = w0 * sc[None, None, :, None]
+                b = by[c.inputs[2]].attrs["value"].astype(np.float64) + np.einsum("ijco,c->o", w0, sh)
+                wn = Node(c.name + "_w", "const", value=w.astype(np.float32))
+                bn = Node(c.name + "_b", "const", value=b.astype(np.float32))
+                i = g.nodes.index(c)
+                g.nodes[i:i + 1] = [wn, bn, Node(c.name, "conv", [n.inputs[0], wn.name, bn.name], **dict(c.attrs))]
+                g.nodes.remove(n)
+                changed = True
+                break
+    return g
