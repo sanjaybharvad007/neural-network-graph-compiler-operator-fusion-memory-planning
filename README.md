@@ -211,3 +211,66 @@ Across the random graphs the passes cut 5,242 nodes to 1,340.
 - **x86 with gcc only.** Not built on ARM or with clang.
 
 ---
+
+## 7. Reproducing
+
+Requirements: gcc, Python 3.10+, `pip install -r requirements.txt`.
+
+```bash
+make test                                         # 28 tests, about 7 seconds
+python3 scripts/compile_demo.py --model resnet14 --emit build/   # prints each stage, keeps the C file
+python3 scripts/run_experiments.py                # all five experiments, about 2.5 minutes
+python3 scripts/report.py                         # figures and tables
+```
+
+Node counts, memory plans and fuzzing results are deterministic. Latency depends on the machine and compiler.
+
+---
+
+## 8. Repository layout
+
+```
+nnc/
+  ir.py          graph, shape inference, float64 reference interpreter
+  passes.py      seven rewrites and the four optimization levels
+  memplan.py     lifetimes, in-place reuse, three planners, lower bound, overlap check
+  codegen.py     C generation (dot and axpy schedules), compile, call
+  tune.py        per-shape choice of unroll factor by measurement
+  models.py      residual and plain networks, random graph generator
+  torch_ref.py   the same graph run by PyTorch
+scripts/
+  run_experiments.py   five experiments -> results/results.json
+  report.py            figures and tables
+  compile_demo.py      compile one network and print each stage
+tests/           28 tests
+results/         measurements, tables, figures
+docs/
+  DESIGN.md          decisions and their reasons
+  EXPERIMENT_LOG.md  what was tried, in order
+```
+
+---
+
+## 9. Testing
+
+- **Reference**: the interpreter's convolution is checked against a direct loop; shape inference against hand-computed shapes.
+- **Passes**: every level keeps the output; levels shrink the graph and remove exactly what they should; duplicates merge; fusion is refused when the conv has a second reader; a scale-and-shift folds into a convolution when exact and is refused when padding makes it inexact.
+- **Planner**: no plan overlaps live tensors, on random graphs, for all strategies with and without in-place reuse; the checker itself rejects a deliberately broken plan.
+- **Code generator**: matches the interpreter under both schedules, four unroll factors and two planners, at levels 0 and 3, and on random graphs.
+- **Tuner** returns a valid choice for every convolution, and the tuned program is still correct.
+- **PyTorch** agrees with the interpreter on the exported graph, as an outside check on the reference.
+
+---
+
+## 10. References
+
+- Chen, Moreau, Jiang, et al. *TVM: An Automated End-to-End Optimizing Compiler for Deep Learning.* OSDI 2018. [arXiv:1802.04799](https://arxiv.org/abs/1802.04799)
+- Ragan-Kelley, Barnes, Adams, Paris, Durand, Amarasinghe. *Halide: A Language and Compiler for Optimizing Parallelism, Locality, and Recomputation in Image Processing Pipelines.* PLDI 2013.
+- Pisarchyk, Lee. *Efficient Memory Management for Deep Neural Net Inference.* 2020. [arXiv:2001.03288](https://arxiv.org/abs/2001.03288)
+- Lattner, Amini, Bondhugula, et al. *MLIR: Scaling Compiler Infrastructure for Domain Specific Computation.* CGO 2021.
+- NVIDIA. *TensorRT Developer Guide*: layer fusion and graph optimization.
+- He, Zhang, Ren, Sun. *Deep Residual Learning for Image Recognition.* CVPR 2016.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
