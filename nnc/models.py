@@ -73,3 +73,51 @@ def vgg(widths=(32, 64, 128), size=32, seed=0):
             x = g.add("maxpool", [x])
     g.outputs = [_head(g, rng, x, c)]
     return g
+
+
+def random_graph(seed, steps=14):
+    """A random valid graph for fuzzing the passes and the code generator."""
+    rng, g = np.random.default_rng(seed), Graph()
+    shapes = {}
+
+    def put(name, shape):
+        shapes[name] = shape
+        return name
+
+    live = [put(g.input((8, 8, 4)), (8, 8, 4))]
+    for _ in range(steps):
+        x = live[int(rng.integers(len(live)))]
+        h, w, c = shapes[x]
+        op = rng.choice(["conv", "conv", "bn", "relu", "relu", "identity", "affine", "add", "pool", "dup"])
+        if op == "conv":
+            k, st = int(rng.choice([1, 3])), int(rng.choice([1, 1, 2]))
+            oc = int(rng.choice([3, 4, 8]))
+            if (h + 2 * (k // 2) - k) // st + 1 < 1:
+                continue
+            n = _conv(g, rng, x, c, oc, k, st)
+            live.append(put(n, ((h + 2 * (k // 2) - k) // st + 1, (w + 2 * (k // 2) - k) // st + 1, oc)))
+        elif op == "bn":
+            live.append(put(_bn(g, rng, x, c), (h, w, c)))
+        elif op in ("relu", "identity"):
+            live.append(put(g.add(op, [x]), (h, w, c)))
+        elif op == "dup":  # the same op on the same input, twice
+            live.append(put(g.add("relu", [x]), (h, w, c)))
+            live.append(put(g.add("relu", [x]), (h, w, c)))
+        elif op == "affine":
+            sh = rng.uniform(-0.5, 0.5, c) if rng.random() < 0.7 else np.zeros(c)
+            live.append(put(g.add("affine", [x, g.const(rng.uniform(0.5, 1.5, c)), g.const(sh)], act=None), (h, w, c)))
+        elif op == "add":
+            same = [t for t in live if shapes[t] == (h, w, c)]
+            live.append(put(g.add("add", [x, same[int(rng.integers(len(same)))]], act=None), (h, w, c)))
+        elif op == "pool" and h >= 2 and w >= 2:
+            live.append(put(g.add("maxpool", [x]), (h // 2, w // 2, c)))
+    g.outputs = [_head(g, rng, live[-1], shapes[live[-1]][2], classes=5)]
+    return g
+
+
+ZOO = {
+    "resnet8": lambda: resnet(1),
+    "resnet14": lambda: resnet(2),
+    "resnet20": lambda: resnet(3),
+    "vgg6": lambda: vgg(),
+}
