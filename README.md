@@ -186,3 +186,28 @@ Random valid graphs (convolutions with random kernel, stride and width; batch no
 Across the random graphs the passes cut 5,242 nodes to 1,340.
 
 ---
+
+## 5. What did not work
+
+- **The first code generator was 5× slower than PyTorch on residual networks** (2.9 ms against 0.5 ms on resnet8) while being only 1.6× slower on vgg6. The difference between the networks was the clue: the residual networks spend most of their arithmetic in 16-channel layers, which the plain axpy loop handles badly (§4.3). Unrolling by input channel fixed it.
+- **Tuning candidates 1, 2, 4, 8 left the first layer slow.** It has three input channels, so every candidate above 2 fell back to the one-channel remainder loop. Adding 3 as a candidate took that layer from 6.9 to 20.2 billion multiply-adds per second.
+- **I expected the graph passes to be the main speedup.** They are worth at most 19%, and with tuned convolutions the sign is not even consistent (§4.2).
+- **The optimized graph being slower than the lowered one** on residual networks under the tuned schedule is unexplained. I ruled out one cause: staggering buffer offsets so they are not page-aligned relative to each other changed nothing (0.457 → 0.442–0.437 ms at level 3, 0.387 → 0.390–0.359 at level 0). With one unroll factor for every layer the optimized graph *is* faster (0.63 against 0.69 ms at factor 4), and adding passes one at a time moved the time up and down by about 10% with no pattern. My reading is that at this point incidental differences in how the C compiler lays out each variant are as large as the effect being measured.
+- **Folding the input normalization into the first convolution**, the obvious thing to do, is incorrect with zero padding. The first version of the pass did it, and the equivalence test failed at the image border.
+
+---
+
+## 6. Limitations
+
+- **CPU only.** No CUDA is generated and nothing was run on a GPU or compared against TensorRT or TVM.
+- **Small networks, one input size.** 32×32 images, at most 64 or 128 channels, 8 to 20 layers. The comparison with PyTorch would likely go the other way on large images and wide layers, where cache blocking matters and this code generator does none.
+- **Random weights.** Nothing is trained; correctness means agreement with the reference interpreter, to float32 rounding.
+- **Batch of one, one thread.** No batching and no threading.
+- **Narrow operator set.** Convolution (any odd kernel, stride, symmetric padding), linear, batch norm, per-channel scale and shift, add, ReLU, 2×2 max-pool, global average. No depthwise or grouped convolution, no concatenation, no other activation.
+- **No model importer.** Graphs are built in Python; there is no ONNX reader.
+- **One tuning knob.** The tuner picks an unroll factor per convolution shape, measured in isolation. There is no search over loop order, tiling or layout.
+- **Explanations of the two performance effects are unverified**: I did not inspect assembly or hardware counters (§4.3, §5).
+- **Shared virtual machine.** Timings vary by a few percent between passes; ranges are in the tables file.
+- **x86 with gcc only.** Not built on ARM or with clang.
+
+---
