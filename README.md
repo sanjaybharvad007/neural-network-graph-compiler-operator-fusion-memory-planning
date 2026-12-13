@@ -47,3 +47,40 @@ There is no GPU here. The compiler targets CPU and emits C; every number below w
 | 8 | **Folding a shift into a padded convolution is wrong at the border.** It is the one rewrite the folding pass has to refuse, and a test pins it. | §2, §5 |
 
 ---
+
+## 2. How it works
+
+```
+exported graph -> lower -> optimize -> plan memory -> tune -> generate C -> gcc -> run
+  conv, batchnorm,   batch norm      dead code,       lifetimes,    time each     one function,
+  relu, identity,    to scale and    duplicates,      shared        conv shape    literal bounds,
+  unused heads,      shift;          BN folding,      arena         per           one arena
+  const arithmetic   fold constants  fusion                         candidate
+```
+
+**The graph** (`nnc/ir.py`). Nodes in execution order, one output each. Weights are constant nodes, so passes treat them like any other value. A float64 interpreter defines what every graph means; everything else is tested against it.
+
+**Passes** (`nnc/passes.py`).
+
+| Pass | What it does |
+|---|---|
+| lower batch norm | Rewrites batch norm as a per-channel scale and shift, expressed as arithmetic on constants. |
+| fold constants | Evaluates every node whose inputs are all constants. |
+| eliminate dead code | Drops whatever no output depends on, such as an auxiliary training head. |
+| remove identity | Dropout at inference is a no-op. |
+| common subexpressions | Two nodes with the same op, inputs and attributes become one. |
+| fold affine | Multiplies a scale-and-shift into the convolution next to it. |
+| fuse activations | `conv -> relu` becomes one node, when nothing else reads the conv. |
+
+Folding a scale-and-shift that comes *before* a convolution has a trap. With zero padding, border pixels of the unfolded network see `shift` in the padded positions' neighbours but zeros in the padding itself; after folding, the bias assumes every position saw `shift`. The pass folds only when the shift is zero or the convolution has no padding.
+
+**Memory planning** (`nnc/memplan.py`). A tensor is needed from the node that produces it to the last node that reads it. Tensors whose lifetimes do not overlap may share bytes. Elementwise nodes may write over their input when nothing else reads it. Three strategies: one buffer per tensor; first fit in execution order; largest tensor first (the heuristic TensorFlow Lite uses). The lower bound is the most bytes alive at any one step.
+
+**Code generation** (`nnc/codegen.py`). One C function for the whole network. Every loop bound, stride and offset is a literal, so the C compiler specializes each layer. Two convolution schedules:
+
+- **dot**: for each output channel, one running sum over the input patch. C does not allow reordering a floating-point sum, so this stays scalar.
+- **axpy**: for each input value, add `value × weights` to all output channels at once. Each output channel keeps its own sum in the original order, so nothing is reordered and the inner loop vectorizes.
+
+**Tuning** (`nnc/tune.py`). The axpy loop can take 1, 2, 3, 4 or 8 input channels per pass. Each distinct convolution shape is compiled alone, once per candidate, and timed; the fastest is used.
+
+---
