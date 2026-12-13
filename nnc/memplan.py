@@ -59,3 +59,59 @@ def lower_bound(buffers):
     for b in buffers:
         live[b["first"]:b["last"] + 1] += b["size"]
     return int(live.max())
+
+
+def _place(order, buffers):
+    """Give each buffer, in `order`, the lowest offset that does not collide
+    with an already placed buffer alive at the same time."""
+    offset = {}
+    for i in order:
+        b = buffers[i]
+        busy = sorted((offset[j], offset[j] + buffers[j]["size"]) for j in offset
+                      if not (buffers[j]["last"] < b["first"] or b["last"] < buffers[j]["first"]))
+        at = 0
+        for lo, hi in busy:
+            if at + b["size"] <= lo:
+                break
+            at = max(at, hi)
+        offset[i] = at
+    return offset
+
+
+def plan(graph, strategy="greedy_size", inplace=True):
+    """Return {offsets: tensor -> byte offset, total: arena bytes, bound, buffers}.
+
+    naive        every tensor gets its own bytes
+    first_fit    place tensors in the order they are produced
+    greedy_size  place the largest tensors first (the heuristic TFLite uses)
+    """
+    buffers, owner = lifetimes(graph, inplace)
+    n = len(buffers)
+    if strategy == "naive":
+        offset, at = {}, 0
+        for i in range(n):
+            offset[i] = at
+            at += buffers[i]["size"]
+    elif strategy == "first_fit":
+        offset = _place(range(n), buffers)
+    elif strategy == "greedy_size":
+        offset = _place(sorted(range(n), key=lambda i: (-buffers[i]["size"], buffers[i]["first"])), buffers)
+    else:
+        raise ValueError(strategy)
+    total = max((offset[i] + buffers[i]["size"] for i in range(n)), default=0)
+    return {"offsets": {t: offset[b] for t, b in owner.items()}, "total": int(total),
+            "bound": lower_bound(buffers), "buffers": n}
+
+
+def check(graph, result, inplace):
+    """True if no two tensors alive at the same step overlap in memory."""
+    buffers, owner = lifetimes(graph, inplace)
+    off = {b: result["offsets"][buffers[b]["tensors"][0]] for b in range(len(buffers))}
+    for i in range(len(buffers)):
+        for j in range(i):
+            a, b = buffers[i], buffers[j]
+            if a["last"] < b["first"] or b["last"] < a["first"]:
+                continue
+            if off[i] < off[j] + b["size"] and off[j] < off[i] + a["size"]:
+                return False
+    return True
