@@ -153,3 +153,36 @@ Billions of multiply-adds per second for each convolution shape in resnet14, by 
 The two 16-output-channel convolutions are an order of magnitude slower than the rest until three or more input channels are processed per pass. With 16 outputs the running sums are a single 512-bit vector that is stored and reloaded on every pass, so each pass has to wait for the previous one; adding several products before the store removes most of those round trips. That explanation fits the numbers, but I did not read the generated assembly to confirm it, and it does not explain why the jump is at exactly three.
 
 This is why residual networks went from 5× slower than PyTorch to level with it: their first stage is all 16-channel convolutions.
+
+### 4.4 Memory planning
+
+![Memory](results/figures/fig3_memory.png)
+
+Kilobytes of activation memory for the optimized graphs:
+
+| Model | One buffer per tensor | + in-place ops | First fit | Largest first | Lower bound |
+|---|---:|---:|---:|---:|---:|
+| resnet8 | 584 | 360 | 216 | 192 | 192 |
+| resnet14 | 1,032 | 584 | 216 | 192 | 192 |
+| resnet20 | 1,480 | 808 | 216 | 192 | 192 |
+| vgg6 | 521 | 521 | 280 | 256 | 256 |
+
+- **Planned memory does not grow with depth.** A residual network needs the block input, the branch output and one working tensor alive at once, however many blocks there are: 192 kB for 8, 14 and 20 layers.
+- **Largest-first hits the lower bound on all four.** First fit is 9–13% above it.
+- **From the exported graph** with one buffer per tensor (1,320 to 3,336 kB), the total reduction is 7–17×.
+
+On 300 random graphs largest-first is exactly at the bound for 99.7% and at worst 37.5% above it; first fit is at the bound for 93% and at worst 36% above.
+
+### 4.5 Fuzzing
+
+Random valid graphs (convolutions with random kernel, stride and width; batch norm; ReLU; identity; scale-and-shift; residual additions; pooling; deliberate duplicates), each checked against the interpreter:
+
+| Check | Count | Failures |
+|---|---:|---:|
+| Output after each optimization level equals the original | 1,200 | 0 |
+| Generated C equals the interpreter (four pass/planner/schedule combinations) | 240 | 0 |
+| No two live tensors overlap in the memory plan | 1,800 | 0 |
+
+Across the random graphs the passes cut 5,242 nodes to 1,340.
+
+---
