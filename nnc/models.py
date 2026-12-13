@@ -57,3 +57,19 @@ def resnet(blocks=2, widths=(16, 32, 64), size=32, seed=0):
     g.outputs = [_head(g, rng, x, c)]
     del aux
     return g
+
+
+def vgg(widths=(32, 64, 128), size=32, seed=0):
+    """Plain stacked convolutions with pooling: no branches."""
+    rng, g = np.random.default_rng(seed), Graph()
+    x = _normalize(g, g.input((size, size, 3)))
+    c = 3
+    for i, wd in enumerate(widths):
+        for _ in range(2):
+            x = g.add("relu", [_bn(g, rng, _conv(g, rng, x, c, wd), wd)])
+            x = g.add("identity", [x])
+            c = wd
+        if i < len(widths) - 1:
+            x = g.add("maxpool", [x])
+    g.outputs = [_head(g, rng, x, c)]
+    return g
