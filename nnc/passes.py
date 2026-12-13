@@ -158,3 +158,44 @@ def fold_affine(graph):
                 changed = True
                 break
     return g
+
+
+FUSABLE = ("conv", "dense", "add", "affine")
+
+
+def fuse_activations(graph):
+    """op -> relu becomes one op with a built-in relu, when nothing else
+    reads the op's output."""
+    g = graph.copy()
+    by, use = g.by_name(), g.consumers()
+    mapping, drop = {}, set()
+    for n in g.nodes:
+        if n.op != "relu":
+            continue
+        src = by[n.inputs[0]]
+        if src.op in FUSABLE and not src.attrs.get("act") and len(use[src.name]) == 1 and src.name not in g.outputs:
+            src.attrs["act"] = "relu"
+            mapping[n.name] = src.name
+            drop.add(n.name)
+    g.nodes = [n for n in g.nodes if n.name not in drop]
+    _rename(g, mapping)
+    return g
+
+
+LEVELS = {
+    0: [lower_batchnorm, fold_constants],
+    1: [lower_batchnorm, fold_constants, eliminate_dead, remove_identity, eliminate_common_subexpressions, eliminate_dead],
+    2: [lower_batchnorm, fold_constants, eliminate_dead, remove_identity, eliminate_common_subexpressions,
+        fold_affine, eliminate_dead],
+    3: [lower_batchnorm, fold_constants, eliminate_dead, remove_identity, eliminate_common_subexpressions,
+        fold_affine, fuse_activations, eliminate_common_subexpressions, eliminate_dead],
+}
+LEVEL_NAMES = {0: "lowered only", 1: "+ dead code, identity, duplicates", 2: "+ batch-norm folding", 3: "+ activation fusion"}
+
+
+def optimize(graph, level=3):
+    """Level 0 only makes the graph compilable (batch norm lowered, constant
+    arithmetic folded). Each further level adds passes."""
+    for p in LEVELS[level]:
+        graph = p(graph)
+    return graph
