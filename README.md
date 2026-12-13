@@ -84,3 +84,31 @@ Folding a scale-and-shift that comes *before* a convolution has a trap. With zer
 **Tuning** (`nnc/tune.py`). The axpy loop can take 1, 2, 3, 4 or 8 input channels per pass. Each distinct convolution shape is compiled alone, once per candidate, and timed; the fastest is used.
 
 ---
+
+## 3. Setup
+
+- **Networks**: three CIFAR-style residual networks (8, 14 and 20 weighted layers; widths 16/32/64) and a 6-conv plain network (widths 32/64/128), on a 32×32×3 input. They are built the way an exporter leaves them: batch norm after every conv, dropout as identity, an unused auxiliary head, a repeated ReLU, and input normalization as separate constant arithmetic.
+- **Weights are random.** The experiments measure correctness against the reference and speed. No network is trained and no accuracy is reported.
+- **Baseline**: PyTorch 2.15, one thread, batch of one, traced with `torch.jit.trace`, on both the exported and the optimized graph.
+- **Machine**: 2 cores of an Intel Xeon at 2.3 GHz with AVX-512, gcc 13.3 with `-O3 -march=native`, one thread. Latency is the median of five timing passes, each the best of repeated calls.
+
+---
+
+## 4. Results
+
+Full tables: [`results/tables.md`](results/tables.md).
+
+### 4.1 Graph passes
+
+![Graph size by level](results/figures/fig2_passes.png)
+
+| Model | As exported | Lowered | + dead code, identity, duplicates | + batch-norm folding | + activation fusion |
+|---|---:|---:|---:|---:|---:|
+| resnet8 | 42 | 39 | 34 | 25 | 18 |
+| resnet14 | 69 | 66 | 58 | 43 | 30 |
+| resnet20 | 96 | 93 | 82 | 61 | 42 |
+| vgg6 | 32 | 29 | 23 | 17 | 11 |
+
+The optimized resnet14 is 15 convolutions (7 with a fused ReLU), 6 additions with a fused ReLU, 6 standalone ReLUs, one input scale-and-shift, an average and a linear layer. The largest difference from the exported graph's output, relative to the largest output value, is 6×10⁻⁸: float32 rounding of the folded weights.
+
+Two things survive that a reader might expect to vanish. The input normalization stays a separate node because its shift cannot be folded into the padded first convolution (§2). And six ReLUs stay unfused: each follows a residual addition whose ReLU was already fused, the leftover of the exporter's repeated ReLU. A pass that knows `relu(relu(x)) = relu(x)` would remove them; this compiler does not have it.
