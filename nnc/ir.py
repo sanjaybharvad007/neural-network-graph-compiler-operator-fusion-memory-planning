@@ -99,3 +99,56 @@ class Graph:
             else:
                 s[n.name] = a[0]
         return s
+
+
+def act(x, kind):
+    return np.maximum(x, 0) if kind == "relu" else x
+
+
+def conv_ref(x, w, b, stride, pad):
+    k = w.shape[0]
+    xp = np.pad(x, ((pad, pad), (pad, pad), (0, 0)))
+    win = np.lib.stride_tricks.sliding_window_view(xp, (k, k), axis=(0, 1))[::stride, ::stride]
+    return np.einsum("hwcij,ijco->hwo", win, w, optimize=True) + b
+
+
+def evaluate(node, a):
+    """Compute one node from its input arrays (float64 reference)."""
+    op, at = node.op, node.attrs
+    if op == "conv":
+        y = conv_ref(a[0], a[1], a[2], at["stride"], at["pad"])
+    elif op == "dense":
+        y = a[0] @ a[1] + a[2]
+    elif op == "batchnorm":
+        y = (a[0] - a[3]) / np.sqrt(a[4] + at["eps"]) * a[1] + a[2]
+    elif op == "affine":
+        y = a[0] * a[1] + a[2]
+    elif op == "add":
+        y = a[0] + a[1]
+    elif op == "mul":
+        y = a[0] * a[1]
+    elif op == "relu":
+        y = np.maximum(a[0], 0)
+    elif op == "identity":
+        y = a[0]
+    elif op == "maxpool":
+        h, w, c = a[0].shape
+        y = a[0][:h // 2 * 2, :w // 2 * 2].reshape(h // 2, 2, w // 2, 2, c).max(axis=(1, 3))
+    elif op == "gap":
+        y = a[0].mean(axis=(0, 1))
+    else:
+        raise ValueError(op)
+    return act(y, at.get("act"))
+
+
+def interpret(graph, x):
+    """Reference execution in float64. Returns the graph outputs."""
+    v = {}
+    for n in graph.nodes:
+        if n.op == "const":
+            v[n.name] = n.attrs["value"].astype(np.float64)
+        elif n.op == "input":
+            v[n.name] = np.asarray(x, np.float64)
+        else:
+            v[n.name] = evaluate(n, [v[i] for i in n.inputs])
+    return [v[o] for o in graph.outputs]
